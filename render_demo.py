@@ -1,10 +1,8 @@
-"""Public, inert MCP integration demo. Never performs any telephone action.
-
-The full authenticated implementation remains in jumo/. This demo deliberately
-has no access to it, no secrets, no provider client, no personal records, and
-no real-call configuration switch.
-"""
+"""MCP integration: inert phone simulation and opt-in generic push alerts."""
 import os
+import re
+import hmac
+import httpx
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -38,6 +36,55 @@ def create_app():
     )
     attempts: list[float] = []
     lock = threading.Lock()
+    push_attempts: list[float] = []
+    topic = os.getenv("JUMO_NTFY_TOPIC", "")
+    key = os.getenv("JUMO_PUSH_KEY", "")
+    push_enabled = (
+        os.getenv("JUMO_PUSH_ENABLED", "").lower() == "true"
+        and re.fullmatch(r"[A-Za-z0-9_-]{32,64}", topic) is not None
+        and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", key) is not None
+        and not hmac.compare_digest(topic, key)
+    )
+
+    @mcp.tool(structured_output=True, annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
+    def notificar_gabriel(
+        simular: bool = True,
+        codigo: Annotated[str, Field(max_length=128)] = "",
+    ) -> dict[str, Any]:
+        """Envia alerta sonoro genérico via ntfy, não SMS. Por padrão simula.
+        Envio real exige pedido explícito do usuário e código exclusivo Jumo.
+        Nunca solicita senha de conta, mensagem, telefone ou tópico.
+        Use simular=True em testes; nunca repita automaticamente uma falha."""
+        if simular:
+            return {"estado": "simulada", "notificacao_enviada": False, "canal": "push_ntfy",
+                    "aviso": "Nenhuma notificação externa foi enviada."}
+        if not push_enabled:
+            return {"estado": "recusada", "notificacao_enviada": False, "motivo": "push_desativado"}
+        if not hmac.compare_digest(codigo.encode(), key.encode()):
+            return {"estado": "recusada", "notificacao_enviada": False, "motivo": "codigo_invalido"}
+        with lock:
+            now = time.monotonic()
+            push_attempts[:] = [t for t in push_attempts if t > now - WINDOW]
+            if len(push_attempts) >= LIMIT:
+                return {"estado": "recusada", "notificacao_enviada": False, "motivo": "limite_24h"}
+            if push_attempts and now - push_attempts[-1] < COOLDOWN_SECONDS:
+                return {"estado": "recusada", "notificacao_enviada": False, "motivo": "intervalo_minimo"}
+            push_attempts.append(now)
+        try:
+            response = httpx.post(
+                "https://ntfy.sh/" + topic,
+                content="O Jumo tem um aviso para voce. Abra o ChatGPT.",
+                headers={"Title": "Jumo", "Priority": "5", "Tags": "bell",
+                         "Content-Type": "text/plain; charset=utf-8"},
+                timeout=10.0, follow_redirects=False,
+            )
+            if not 200 <= response.status_code < 300:
+                return {"estado": "falha_provedor", "notificacao_enviada": False}
+        except httpx.HTTPError:
+            return {"estado": "entrega_indeterminada", "notificacao_enviada": None}
+        return {"estado": "aceita_pelo_provedor", "notificacao_enviada": True,
+                "entrega_no_celular_confirmada": False, "canal": "push_ntfy"}
 
     def prune(now: float):
         attempts[:] = [t for t in attempts if t > now - WINDOW]
@@ -51,7 +98,10 @@ def create_app():
             return {"modo": "simulacao", "chamadas_reais_habilitadas": False,
                     "tentativas_24h": len(attempts), "limite_24h": LIMIT,
                     "intervalo_segundos": COOLDOWN_SECONDS,
-                    "persistencia": "somente_na_instancia_atual"}
+                    "persistencia": "somente_na_instancia_atual",
+                    "push_habilitado": push_enabled,
+                    "push_tentativas_24h": sum(t > time.monotonic() - WINDOW for t in push_attempts),
+                    "push_limite_24h": LIMIT}
 
     @mcp.tool(structured_output=True, annotations=ToolAnnotations(
         readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
