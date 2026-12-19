@@ -1,5 +1,11 @@
 """MCP integration: inert phone simulation and opt-in generic push alerts."""
 import os
+import asyncio
+import math
+import struct
+import subprocess
+import sys
+from contextlib import suppress
 import re
 import hmac
 import httpx
@@ -19,6 +25,104 @@ COOLDOWN_SECONDS = 300
 WINDOW = 86400
 
 
+SIP_DOMAIN = "sip.linphone.org"
+SIP_USER = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{2,63}")
+
+def sip_settings():
+    user = os.getenv("JUMO_SIP_USER", "")
+    destination = os.getenv("JUMO_SIP_DESTINATION", "")
+    password = os.getenv("JUMO_SIP_PASSWORD", "")
+    key = os.getenv("JUMO_SIP_KEY", "")
+    configured = bool(
+        SIP_USER.fullmatch(user) and SIP_USER.fullmatch(destination)
+        and user.casefold() != destination.casefold()
+        and 8 <= len(password) <= 256
+        and not any(ord(c) < 32 or c in '"\\' for c in password)
+        and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", key)
+        and not hmac.compare_digest(password.encode(), key.encode())
+    )
+    return user, destination, password, key, configured
+
+def sip_enabled():
+    return os.getenv("JUMO_SIP_ENABLED", "").lower() == "true" and sip_settings()[-1]
+
+def alert_pcm(rate, channels, seconds=2):
+    samples = bytearray()
+    for i in range(rate * seconds):
+        t = i / rate
+        active = t % 0.5 < 0.32
+        v = int(4200 * math.sin(2 * math.pi * (660 if t < 1 else 880) * t)) if active else 0
+        samples.extend(struct.pack("<h", v) * channels)
+    return bytes(samples)
+
+async def sip_worker():
+    from baresip import Account, Config, Runtime, UserAgent
+    user, dest, password, key, configured = sip_settings()
+    if not sip_enabled() or not hmac.compare_digest(sys.stdin.read(256).encode(), key.encode()):
+        return "recusada"
+    runtime = Runtime(command_timeout=4)
+    ua = call = None
+    phase = "falha_registro"
+    try:
+        await runtime.start(Config(audio_driver="aumem", max_concurrent_calls=1,
+                                   sip_trace=False, extra_config_text="sip_verify_server yes"))
+        account = Account(user=user, domain=SIP_DOMAIN, password=password,
+                          transport="tls", media_encryption="srtp",
+                          audio_codecs=("pcmu", "pcma", "opus"),
+                          extra_params=("medianat=ice", "stunserver=stun:stun.linphone.org:3478"))
+        ua = await UserAgent.create(runtime, account)
+        await ua.register(timeout=8)
+        phase = "falha_chamada_ou_sem_resposta"
+        call = await ua.dial("sip:" + dest + "@" + SIP_DOMAIN + ";transport=tls", video=False)
+        await call.wait_established(timeout=20)
+        phase = "atendida_sem_audio_confirmado"
+        audio = call.audio
+        for _ in range(10):
+            with suppress(Exception):
+                info = audio.info()
+                if info.tx_ready:
+                    break
+            await asyncio.sleep(0.1)
+        else:
+            return phase
+        rate, channels = info.tx_sample_rate, info.tx_channels
+        if not (8000 <= rate <= 48000 and channels in (1, 2)):
+            return phase
+        pcm = alert_pcm(rate, channels)
+        frame = max(1, rate * 20 // 1000) * channels * 2
+        for offset in range(0, len(pcm), frame):
+            chunk = pcm[offset:offset+frame]
+            if audio.write(chunk) != len(chunk):
+                return phase
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.25)
+        return "atendida_audio_enfileirado"
+    except Exception:
+        return phase
+    finally:
+        if call is not None:
+            with suppress(Exception):
+                await call.hangup()
+        if ua is not None:
+            with suppress(Exception):
+                await ua.unregister(timeout=2)
+        with suppress(Exception):
+            await runtime.close()
+
+def run_sip_worker(code):
+    try:
+        result = subprocess.run([sys.executable, __file__, "--sip-worker"],
+                                input=code, text=True, capture_output=True,
+                                timeout=50, check=False)
+        permitted = {"recusada", "falha_registro", "falha_chamada_ou_sem_resposta",
+                     "atendida_sem_audio_confirmado", "atendida_audio_enfileirado"}
+        for line in reversed(result.stdout.splitlines()):
+            if line.startswith("JUMO_RESULT:") and line[12:] in permitted:
+                return line[12:]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "resultado_indeterminado"
+
 def create_app():
     hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "")
     allowed = ["127.0.0.1:*", "localhost:*", "testserver"]
@@ -36,6 +140,8 @@ def create_app():
     )
     attempts: list[float] = []
     lock = threading.Lock()
+    sip_attempts: list[float] = []
+    sip_active = False
     push_attempts: list[float] = []
     topic = os.getenv("JUMO_NTFY_TOPIC", "")
     key = os.getenv("JUMO_PUSH_KEY", "")
@@ -108,6 +214,39 @@ def create_app():
         return {"estado": "aceita_pelo_provedor", "notificacao_enviada": True,
                 "entrega_no_celular_confirmada": False, "canal": "push_ntfy"}
 
+    @mcp.tool(structured_output=True, annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
+    def ligar_linphone(simular: bool = True,
+                       codigo: Annotated[str, Field(max_length=128)] = "") -> dict[str, Any]:
+        """Alerta por chamada VoIP gratuita ao único usuário Linphone configurado.
+        Padrão: simulação. Chamada real exige pedido explícito e código exclusivo.
+        Não aceita destinatário, número telefônico ou mensagem. Não grava áudio.
+        Não repita automaticamente uma falha."""
+        nonlocal sip_active
+        if simular:
+            return {"estado": "simulada", "chamada_real": False, "canal": "linphone_sip"}
+        if not sip_enabled():
+            return {"estado": "recusada", "chamada_real": False, "motivo": "voip_desativado_ou_incompleto"}
+        if not hmac.compare_digest(codigo.encode(), sip_settings()[3].encode()):
+            return {"estado": "recusada", "chamada_real": False, "motivo": "codigo_invalido"}
+        with lock:
+            now = time.monotonic()
+            sip_attempts[:] = [t for t in sip_attempts if t > now - WINDOW]
+            if sip_active or (sip_attempts and now - sip_attempts[-1] < COOLDOWN_SECONDS):
+                return {"estado": "recusada", "chamada_real": False, "motivo": "intervalo_minimo"}
+            if len(sip_attempts) >= LIMIT:
+                return {"estado": "recusada", "chamada_real": False, "motivo": "limite_24h"}
+            sip_attempts.append(now)
+            sip_active = True
+        try:
+            state = run_sip_worker(codigo)
+            return {"estado": state, "canal": "linphone_sip",
+                    "chamada_real": True if state.startswith("atendida") else None,
+                    "entrega_audio_confirmada": False}
+        finally:
+            with lock:
+                sip_active = False
+
     def prune(now: float):
         attempts[:] = [t for t in attempts if t > now - WINDOW]
 
@@ -117,10 +256,14 @@ def create_app():
         """Consulta limites demonstrativos, sem ler dados de terceiros."""
         with lock:
             prune(time.monotonic())
-            return {"modo": "simulacao", "chamadas_reais_habilitadas": False,
+            return {"modo": "voip" if sip_enabled() else "simulacao", "chamadas_reais_habilitadas": sip_enabled(),
                     "tentativas_24h": len(attempts), "limite_24h": LIMIT,
                     "intervalo_segundos": COOLDOWN_SECONDS,
                     "persistencia": "somente_na_instancia_atual",
+                    "voip_habilitado": sip_enabled(),
+                    "voip_configurado": sip_settings()[-1],
+                    "voip_tentativas_24h": sum(t > time.monotonic() - WINDOW for t in sip_attempts),
+                    "voip_limite_24h": LIMIT,
                     "push_habilitado": push_enabled,
                     "push_tentativas_24h": sum(t > time.monotonic() - WINDOW for t in push_attempts),
                     "push_limite_24h": LIMIT}
@@ -171,12 +314,16 @@ def create_app():
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "modo": "simulacao", "chamadas_reais_habilitadas": False}
+        return {"status": "ok", "modo": "voip" if sip_enabled() else "simulacao", "chamadas_reais_habilitadas": sip_enabled()}
 
     @app.get("/")
     def home():
-        return {"servico": "Jumo Phone", "mcp": "/mcp", "modo": "simulacao",
-                "chamadas_reais_habilitadas": False, "aviso": "Endpoint demonstrativo público."}
+        return {"servico": "Jumo Phone", "mcp": "/mcp", "modo": "voip" if sip_enabled() else "simulacao",
+                "chamadas_reais_habilitadas": sip_enabled(), "aviso": "Endpoint demonstrativo público."}
 
     app.mount("/", mcp_asgi)
     return app
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--sip-worker"]:
+    print("JUMO_RESULT:" + asyncio.run(sip_worker()), flush=True)
