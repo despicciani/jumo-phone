@@ -46,6 +46,27 @@ def create_app():
         and not hmac.compare_digest(topic, key)
     )
 
+    def safe_provider_status(response):
+        result = {"http_status": response.status_code}
+        try:
+            value = response.json().get("code")
+            if isinstance(value, int):
+                result["provider_code"] = value
+        except (ValueError, AttributeError):
+            pass
+        return result
+
+    probe_lock = threading.Lock()
+    probe_cache = {}
+    probe_at = 0.0
+
+    def probe(url):
+        try:
+            response = httpx.get(url, timeout=8.0, follow_redirects=False)
+            return safe_provider_status(response)
+        except httpx.HTTPError as exc:
+            return {"erro": type(exc).__name__}
+
     @mcp.tool(structured_output=True, annotations=ToolAnnotations(
         readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
     def notificar_gabriel(
@@ -80,7 +101,8 @@ def create_app():
                 timeout=10.0, follow_redirects=False,
             )
             if not 200 <= response.status_code < 300:
-                return {"estado": "falha_provedor", "notificacao_enviada": False}
+                return {"estado": "falha_provedor", "notificacao_enviada": False,
+                        **safe_provider_status(response)}
         except httpx.HTTPError:
             return {"estado": "entrega_indeterminada", "notificacao_enviada": None}
         return {"estado": "aceita_pelo_provedor", "notificacao_enviada": True,
@@ -132,6 +154,20 @@ def create_app():
             yield
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.get("/diagnostico-ntfy")
+    def diagnostico_ntfy():
+        """Read-only provider checks, cached to prevent abuse. Never publishes."""
+        nonlocal probe_at, probe_cache
+        if not push_enabled:
+            return {"push_habilitado": False}
+        with probe_lock:
+            if not probe_cache or time.monotonic() - probe_at >= 300:
+                probe_cache = {"saude": probe("https://ntfy.sh/v1/health"),
+                               "leitura_canal": probe("https://ntfy.sh/" + topic + "/auth"),
+                               "notificacao_enviada": False}
+                probe_at = time.monotonic()
+            return probe_cache
 
     @app.get("/health")
     def health():
